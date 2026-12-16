@@ -35,7 +35,7 @@ out (see below), so the endpoint is called with `stream: false`.
 
 Aliases keep the `<vendor>-<tier>` convention and map to OpenRouter ids:
 
-- deepseek-flash -> deepseek/deepseek-v4.1-flash (default; cheapest)
+- deepseek-flash -> deepseek/deepseek-v4.1-flash-1214 (default; cheapest)
 - glm-flash -> z-ai/glm-5.3-flash
 - gemini-flash -> google/gemini-3.8-flash
 - gpt-astra -> openai/gpt-6-astra

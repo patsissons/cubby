@@ -193,12 +193,12 @@ await test('options: webSearch needs the policy and clamps maxResults', () => {
   assert.equal(resolveOptions({ webSearch: false }, parseAiPolicy({}), 'x').options.webSearch, undefined)
 })
 
-const MODEL = { alias: 'deepseek-flash', provider: 'openrouter', id: 'deepseek/deepseek-v4.1-flash' }
+const MODEL = { alias: 'deepseek-flash', provider: 'openrouter', id: 'deepseek/deepseek-v4.1-flash-1214' }
 
 await test('provider: request carries parts, reasoning and the web plugin', () => {
   const messages = normalized([{ role: 'system', content: 'be brief' }, user([text('what?'), image(PNG)])])
   const { body } = buildRequest(MODEL, messages, { maxTokens: 900, reasoning: 'high', webSearch: { maxResults: 4 } })
-  assert.equal(body.model, 'deepseek/deepseek-v4.1-flash')
+  assert.equal(body.model, 'deepseek/deepseek-v4.1-flash-1214')
   assert.deepEqual(body.messages, [
     { role: 'system', content: 'be brief' },
     { role: 'user', content: [text('what?'), image(PNG)] },
