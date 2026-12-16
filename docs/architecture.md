@@ -739,7 +739,7 @@ or `{ maxResults }`, sent as the `web` plugin). Responses carry
 Models are aliases in `cubby.config.json` `ai.models`; unknown aliases throw
 `model_unknown` before any request. Every alias routes through OpenRouter's
 chat completions endpoint (the registry entry's `id` is the OpenRouter model
-id, e.g. `deepseek/deepseek-v4.1-flash`), so one key reaches every vendor.
+id, e.g. `deepseek/deepseek-v4.1-flash-1214`), so one key reaches every vendor.
 The hook resolves the alias, calls OpenRouter with the app's timeout
 (`timeoutSeconds`, default 60), and normalizes to `{ text, usage: { input,
 output, reasoning }, citations, model, provider }`. A missing

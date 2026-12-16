@@ -7,7 +7,7 @@
   "ai": {
     "defaultModel": "deepseek-flash",
     "models": {
-      "deepseek-flash": { "provider": "openrouter", "id": "deepseek/deepseek-v4.1-flash" },
+      "deepseek-flash": { "provider": "openrouter", "id": "deepseek/deepseek-v4.1-flash-1214" },
       "glm-flash": { "provider": "openrouter", "id": "z-ai/glm-5.3-flash" },
       "gemini-flash": { "provider": "openrouter", "id": "google/gemini-3.8-flash" },
       "gpt-astra": { "provider": "openrouter", "id": "openai/gpt-6-astra" },
