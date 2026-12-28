@@ -2,7 +2,9 @@
  * Error type thrown by every cubby foundation method.
  *
  * Known codes: auth_required, not_found, bad_path, model_unknown,
- * provider_unconfigured, provider_error, config_unavailable, bad_request.
+ * provider_unconfigured, provider_error, config_unavailable, bad_request,
+ * and from uploads: upload_interrupted (carries .sent and .total; send the
+ * same file again to resume), file_rejected, file_too_large, aborted.
  */
 export class CubbyError extends Error {
   /**

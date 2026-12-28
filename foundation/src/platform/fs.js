@@ -1,4 +1,5 @@
 import { CubbyError, toCubbyError } from '#core'
+import { createUploader } from './uploads.js'
 
 /** Minimal extension to mime map for string writes. */
 const MIME = {
@@ -43,11 +44,13 @@ export function normalizePath(path) {
  * Paths are always relative to the current app. Cross-app reads pass
  * { app: 'otherapp' } in options (every read method accepts it).
  *
- * @param {{app: string}} state
+ * @param {{app: string, baseUrl: string}} state
  * @param {import('pocketbase').default} pb
+ * @param {object} [deps] test seams for the uploader (fetch, sleep, now)
  */
-export function createFs(state, pb) {
+export function createFs(state, pb, deps) {
   const files = () => pb.collection('files')
+  const uploader = createUploader(state, pb, deps)
 
   /** @param {{app?: string}} [opts] */
   function appOf(opts) {
@@ -94,11 +97,14 @@ export function createFs(state, pb) {
   return {
     /**
      * Create or replace the file at path (upsert on (app, path)).
+     * Pass { resumable: true } to send it in chunks (see upload): slower on a
+     * good connection, but a dropped one costs a chunk, not the file.
      * @param {string} path
      * @param {string | Blob | File} content
+     * @param {{resumable?: boolean, onProgress?: (p: {sent: number, total: number}) => void, signal?: AbortSignal}} [opts]
      * @returns {Promise<{path: string, size: number, updated: string, url: string}>}
      */
-    async write(path, content) {
+    async write(path, content, opts = {}) {
       const app = state.app
       const clean = normalizePath(path)
       const name = clean.split('/').pop()
@@ -111,6 +117,12 @@ export function createFs(state, pb) {
       }
       const file = new File([blob], name, { type: blob.type || 'application/octet-stream' })
 
+      if (opts.resumable) {
+        await uploader({ app, path: clean }, file, { name, onProgress: opts.onProgress, signal: opts.signal })
+        const record = await findOrThrow(app, clean)
+        return { path: clean, size: file.size, updated: record.updated, url: fileUrl(record) }
+      }
+
       try {
         const existing = await find(app, clean)
         const record = existing
@@ -122,6 +134,38 @@ export function createFs(state, pb) {
       } catch (err) {
         throw toCubbyError(err)
       }
+    },
+
+    /**
+     * Send a file into a file field of an existing record, in chunks, so a
+     * slow or dropping connection cannot lose the whole upload. Works for any
+     * collection whose update rule lets the signed-in user change the record
+     * (an app's own collection, not only cubby.fs paths); the field's size
+     * and MIME limits still apply. A single-file field is replaced, a
+     * multi-file field gets the file appended.
+     *
+     * Each chunk is retried on its own (5 times by default, with a growing
+     * wait). If the connection gives out anyway this throws
+     * `upload_interrupted` (with .sent and .total); calling upload again
+     * with the same bytes and target carries on from the chunks the server
+     * already has, for up to 24 hours and across reloads. Fetch the record
+     * afterwards to see the stored file name.
+     *
+     * @param {{collection: string, id: string, field: string}} target
+     * @param {Blob | File} content
+     * @param {{name?: string, chunkSize?: number, retries?: number, signal?: AbortSignal,
+     *   onProgress?: (p: {sent: number, total: number}) => void}} [opts]
+     *   name defaults to the File's; chunkSize defaults to 256 KiB (more for big files)
+     * @returns {Promise<{collection: string, id: string, field: string, file: string, size: number}>}
+     */
+    async upload(target, content, opts = {}) {
+      const collection = String(target?.collection || '')
+      const id = String(target?.id || '')
+      const field = String(target?.field || '')
+      if (!collection || !id || !field) {
+        throw new CubbyError('bad_request', 'upload target needs { collection, id, field }')
+      }
+      return uploader({ collection, id, field }, content, opts)
     },
 
     /**

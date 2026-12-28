@@ -6,6 +6,10 @@
 //   - allowAnonymous: default false (signed-in users only)
 //   - rateLimitSeconds: min seconds between prompts per caller; default 60
 //   - maxImages / maxImageBytes: image parts allowed; default 0 (text only)
+//     An image is a base64 data URL in the request, or an image_file part
+//     naming a file the instance already stores (a record's file field or a
+//     cubby.fs path) that the caller may view; the proxy reads that one
+//     itself, so a client on a slow connection sends the bytes only once.
 //   - reasoning / webSearch: opt-in options; default off
 //   - timeoutSeconds: provider timeout; default 60 (10..300)
 // Validation lives in lib/ai.js and runs before the rate stamp.
@@ -20,7 +24,8 @@ routerAdd(
   '/_cubby/ai/chat',
   (e) => {
     const { resolveModel, loadAppAiPolicy } = require(`${__hooks}/lib/config.js`)
-    const { normalizeMessages, checkContent, resolveOptions } = require(`${__hooks}/lib/ai.js`)
+    const { normalizeMessages, statFileImages, readFileImages, checkContent, resolveOptions } = require(`${__hooks}/lib/ai.js`)
+    const { statImage, readImage } = require(`${__hooks}/lib/files.js`)
     const { buildRequest, parseResponse } = require(`${__hooks}/lib/providers.js`)
 
     let body
@@ -76,7 +81,11 @@ routerAdd(
 
     // Content limits and options, both before the rate stamp so a rejected
     // request does not spend the caller's slot. options.maxTokens is a cost
-    // lever, so it is clamped to the app's cap.
+    // lever, so it is clamped to the app's cap. Stored images are only
+    // looked up here (exists, viewable, an image, within the size cap); they
+    // are read after the rate stamp, since reading is the costly part.
+    const fileError = statFileImages(messages, policy, appName, (ref) => statImage(e, ref, policy.maxImageBytes))
+    if (fileError) return e.json(fileError.error.status, fileError.error.body)
     const contentError = checkContent(messages, policy, appName)
     if (contentError) return e.json(contentError.error.status, contentError.error.body)
     const resolved = resolveOptions(body.options, policy, appName)
@@ -149,6 +158,14 @@ routerAdd(
       request = buildRequest(model, messages, options)
     } catch (err) {
       return e.json(err.status || 500, { code: err.code || 'provider_error', message: err.message || String(err) })
+    }
+
+    // Stored images go in last: the body is already built around their
+    // message parts, so filling the parts fills the request.
+    try {
+      readFileImages(messages, (handle) => readImage(e.app, handle))
+    } catch (err) {
+      return e.json(500, { code: 'file_unreadable', message: `could not read a stored image: ${err.message || err}` })
     }
 
     let res
