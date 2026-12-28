@@ -764,6 +764,217 @@ await test('ai: images, reasoning and web search follow the app policy', async (
   }
 })
 
+// Resumable uploads (cubby.fs.upload, /_cubby/uploads) -----------------------
+
+const KIB = 1024
+const randomBytes = (n) => {
+  const bytes = new Uint8Array(n)
+  for (let i = 0; i < n; i += 65536) crypto.getRandomValues(bytes.subarray(i, Math.min(n, i + 65536)))
+  return bytes
+}
+const sha256 = async (bytes) =>
+  `sha256:${[...new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))].map((b) => b.toString(16).padStart(2, '0')).join('')}`
+const uploads = async (method, path, { token = impersonated.token, json, body } = {}) => {
+  const res = await fetch(`${BASE}/_cubby/uploads${path}`, {
+    method,
+    headers: {
+      ...(token ? { Authorization: token } : {}),
+      ...(json ? { 'Content-Type': 'application/json' } : body ? { 'Content-Type': 'application/octet-stream' } : {}),
+    },
+    body: json ? JSON.stringify(json) : body,
+  })
+  return { status: res.status, body: await res.json().catch(() => ({})) }
+}
+const filesRecord = (path) =>
+  cubby._pb.collection('files').getFirstListItem(cubby._pb.filter('app = {:app} && path = {:path}', { app: 'hello', path }), { requestKey: null })
+
+await test('uploads: fs.write resumable sends a file in chunks and it reads back identical', async () => {
+  const bytes = randomBytes(600 * KIB + 123)
+  const progress = []
+  const meta = await cubby.fs.write('smoke/chunked.bin', new Blob([bytes]), { resumable: true, onProgress: (p) => progress.push(p.sent) })
+  assert.equal(meta.path, 'smoke/chunked.bin')
+  assert.equal(meta.size, bytes.length)
+  assert.deepEqual(progress, [0, 256 * KIB, 512 * KIB, bytes.length], 'three chunks of 256 KiB')
+  const back = new Uint8Array(await (await cubby.fs.readBlob('smoke/chunked.bin')).arrayBuffer())
+  assert.equal(Buffer.compare(Buffer.from(back), Buffer.from(bytes)), 0, 'the joined file is byte-identical')
+  assert.equal((await cubby.fs.list('smoke/chunked.bin'))[0].size, bytes.length)
+
+  // The same path again replaces the file, as a plain write would.
+  const second = randomBytes(70 * KIB)
+  await cubby.fs.write('smoke/chunked.bin', new Blob([second]), { resumable: true })
+  const again = new Uint8Array(await (await cubby.fs.readBlob('smoke/chunked.bin')).arrayBuffer())
+  assert.equal(Buffer.compare(Buffer.from(again), Buffer.from(second)), 0)
+  assert.equal((await cubby.fs.list('smoke/chunked.bin')).length, 1)
+  await cubby.fs.remove('smoke/chunked.bin')
+})
+
+await test('uploads: fs.upload into a record field carries on from a half-sent file', async () => {
+  await cubby.fs.write('smoke/upload-target.bin', 'placeholder')
+  const record = await filesRecord('smoke/upload-target.bin')
+  const target = { collection: 'files', id: record.id, field: 'file' }
+  const bytes = randomBytes(64 * KIB * 3 + 500)
+
+  // A first attempt that got chunks 0 and 2 through before the line dropped.
+  const started = await uploads('POST', '', {
+    json: { ...target, name: 'photo.bin', size: bytes.length, chunkSize: 64 * KIB, fingerprint: await sha256(bytes) },
+  })
+  assert.equal(started.status, 200, JSON.stringify(started.body))
+  assert.deepEqual(
+    { size: started.body.size, chunkSize: started.body.chunkSize, chunks: started.body.chunks, received: started.body.received },
+    { size: bytes.length, chunkSize: 64 * KIB, chunks: 4, received: [] }
+  )
+  const id = started.body.id
+  for (const seq of [0, 2]) {
+    const put = await uploads('PUT', `/${id}/${seq}`, { body: bytes.subarray(seq * 64 * KIB, (seq + 1) * 64 * KIB) })
+    assert.equal(put.status, 200, JSON.stringify(put.body))
+  }
+  // Sending a chunk twice is fine: the first answer may have been lost.
+  const repeat = await uploads('PUT', `/${id}/0`, { body: bytes.subarray(0, 64 * KIB) })
+  assert.deepEqual(repeat.body, { ok: true, seq: 0, received: 2 })
+  assert.deepEqual((await uploads('GET', `/${id}`)).body.received, [0, 2])
+
+  // Completing early names what is missing and leaves the upload usable.
+  const early = await uploads('POST', `/${id}/complete`)
+  assert.equal(early.status, 409)
+  assert.equal(early.body.code, 'upload_incomplete')
+  assert.deepEqual(early.body.missing, [1, 3])
+
+  // The client, given the same bytes and target, sends only what is missing.
+  const progress = []
+  const result = await cubby.fs.upload(target, new File([bytes], 'photo.bin'), { chunkSize: 64 * KIB, onProgress: (p) => progress.push(p.sent) })
+  assert.deepEqual(progress, [128 * KIB, 192 * KIB, bytes.length], 'starts from the two chunks already there')
+  assert.equal(result.collection, 'files')
+  assert.equal(result.id, record.id)
+  assert.equal(result.size, bytes.length)
+  assert.match(result.file, /^photo_.+\.bin$/)
+
+  const after = await filesRecord('smoke/upload-target.bin')
+  assert.equal(after.file, result.file, 'the record now names the uploaded file')
+  const back = new Uint8Array(await (await fetch(cubby._pb.files.getURL(after, after.file))).arrayBuffer())
+  assert.equal(Buffer.compare(Buffer.from(back), Buffer.from(bytes)), 0, 'chunks joined in order, byte-identical')
+
+  // A lost answer to complete: asking again gets the same answer, and the
+  // finished upload takes no more chunks.
+  const twice = await uploads('POST', `/${id}/complete`)
+  assert.equal(twice.status, 200)
+  assert.deepEqual(twice.body, result)
+  assert.equal((await uploads('PUT', `/${id}/1`, { body: bytes.subarray(0, 64 * KIB) })).body.code, 'upload_finished')
+  // The same file sent again starts a new upload, it does not reuse the finished one.
+  const fresh = await uploads('POST', '', {
+    json: { ...target, name: 'photo.bin', size: bytes.length, chunkSize: 64 * KIB, fingerprint: await sha256(bytes) },
+  })
+  assert.notEqual(fresh.body.id, id)
+  assert.deepEqual(fresh.body.received, [])
+  assert.deepEqual((await uploads('DELETE', `/${fresh.body.id}`)).body, { ok: true })
+  assert.equal((await uploads('GET', `/${fresh.body.id}`)).status, 404)
+  await cubby.fs.remove('smoke/upload-target.bin')
+})
+
+await test('uploads: only the signed-in owner, only where they may write, only well-formed chunks', async () => {
+  await cubby.fs.write('smoke/upload-guard.bin', 'placeholder')
+  const record = await filesRecord('smoke/upload-guard.bin')
+  const target = { collection: 'files', id: record.id, field: 'file' }
+  const start = (json, token) => uploads('POST', '', { json: { name: 'a.bin', size: 100 * KIB, ...json }, token })
+
+  assert.equal((await start(target, '')).status, 401, 'anonymous uploads are refused')
+  assert.equal((await start({ collection: 'files', id: record.id })).status, 400, 'a target needs a field')
+  assert.equal((await start({ collection: 'nope', id: record.id, field: 'file' })).body.code, 'target_not_found')
+  assert.equal((await start({ collection: 'files', id: 'nosuchrecord00', field: 'file' })).body.code, 'target_not_found')
+  assert.equal((await start({ collection: 'files', id: record.id, field: 'path' })).body.code, 'bad_target', 'not a file field')
+  // Another user's row in a collection whose update rule is owner-only, and a
+  // hook-only collection: both look like records that are not there.
+  assert.equal((await start({ collection: 'users', id: testUser2.id, field: 'avatar' })).body.code, 'target_not_found')
+  assert.equal((await start({ collection: 'ai_rate', id: record.id, field: 'key' })).status >= 400, true)
+  const tooBig = await start({ ...target, size: 11 * 1024 * KIB })
+  assert.deepEqual({ status: tooBig.status, code: tooBig.body.code }, { status: 413, code: 'file_too_large' }, 'over the field maxSize')
+
+  const mine = await start(target)
+  assert.equal(mine.status, 200)
+  const id = mine.body.id
+  assert.equal(mine.body.chunkSize, 256 * KIB)
+  assert.equal(mine.body.chunks, 1)
+  // Someone else cannot see, feed or finish it.
+  for (const [method, path, extra] of [['GET', `/${id}`], ['PUT', `/${id}/0`, { body: new Uint8Array(100 * KIB) }], ['POST', `/${id}/complete`], ['DELETE', `/${id}`]]) {
+    const other = await uploads(method, path, { ...extra, token: impersonated2.token })
+    assert.deepEqual({ status: other.status, code: other.body.code }, { status: 404, code: 'upload_not_found' }, `${method} ${path} as another user`)
+  }
+  assert.equal((await uploads('PUT', `/${id}/0`, { body: new Uint8Array(10) })).body.code, 'bad_chunk', 'wrong length')
+  assert.equal((await uploads('PUT', `/${id}/1`, { body: new Uint8Array(100 * KIB) })).body.code, 'bad_chunk', 'past the end')
+  assert.equal((await uploads('PUT', `/${id}/x`, { body: new Uint8Array(100 * KIB) })).body.code, 'bad_chunk', 'not a number')
+  assert.equal((await uploads('GET', '/nosuchupload')).status, 404)
+  assert.deepEqual((await uploads('DELETE', `/${id}`)).body, { ok: true })
+
+  // The field's own rules still decide what is kept: an avatar must be an image.
+  const text = new TextEncoder().encode('not an image at all, just text. '.repeat(40))
+  await assert.rejects(
+    () => cubby.fs.upload({ collection: 'users', id: testUser.id, field: 'avatar' }, new File([text], 'avatar.png')),
+    (e) => e.code === 'file_rejected' && e.status === 400
+  )
+  await cubby.fs.remove('smoke/upload-guard.bin')
+})
+
+await test('ai: a stored image is named, not re-sent, and follows the same limits', async () => {
+  const { writeFileSync, mkdirSync, rmSync } = await import('node:fs')
+  const dir = new URL('../pb_public/_smoke-vision/', import.meta.url)
+  mkdirSync(dir, { recursive: true })
+  const png = Buffer.from(PNG_PART.image_url.url.split(',')[1], 'base64')
+  try {
+    writeFileSync(
+      new URL('cubby.json', dir),
+      JSON.stringify({ name: '_smoke-vision', hidden: true, ai: { models: ['deepseek-flash'], rateLimitSeconds: 0, maxTokens: 50, maxImages: 1, maxImageBytes: 1000 } })
+    )
+    await cubby.fs.write('smoke/pixel.png', new Blob([png], { type: 'image/png' }))
+    await cubby.fs.write('smoke/notes.txt', 'plain text')
+    await cubby.fs.write('smoke/big.png', new Blob([png, new Uint8Array(2000)], { type: 'image/png' }))
+    const pixel = await filesRecord('smoke/pixel.png')
+
+    const byPath = cubby.ai.fileImagePart({ path: 'smoke/pixel.png' })
+    assert.deepEqual(byPath, { type: 'image_file', image_file: { app: 'hello', path: 'smoke/pixel.png' } })
+    const byRecord = cubby.ai.fileImagePart({ collection: 'files', id: pixel.id, field: 'file' })
+    assert.deepEqual(byRecord, { type: 'image_file', image_file: { collection: 'files', id: pixel.id, field: 'file' } })
+    assert.throws(() => cubby.ai.fileImagePart({ collection: 'files' }), (e) => e.code === 'bad_request')
+
+    const chat = async (content, token = impersonated.token) => {
+      const res = await fetch(`${BASE}/_cubby/ai/chat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: token },
+        body: JSON.stringify({ app: '_smoke-vision', messages: [{ role: 'user', content }] }),
+      })
+      return { status: res.status, code: (await res.json()).code }
+    }
+    const ask = { type: 'text', text: 'What color is this?' }
+    // 200 with a key, 503 without one, 502 when the key is not a real one:
+    // in every case the request got past validation with the image attached.
+    const through = (r, what) => assert.ok([200, 502, 503].includes(r.status), `${what} (got ${r.status} ${r.code})`)
+    through(await chat([ask, byPath]), 'a cubby.fs path')
+    through(await chat([ask, byRecord]), "a record's file field")
+    through(await chat([ask, { type: 'image_file', image_file: { ...byRecord.image_file, name: pixel.file } }]), 'a named file of the field')
+
+    const refused = async (part, expected, what) => assert.deepEqual(await chat([ask, part]), expected, what)
+    await refused(cubby.ai.fileImagePart({ path: 'smoke/missing.png' }), { status: 404, code: 'file_not_found' }, 'no such path')
+    await refused(cubby.ai.fileImagePart({ collection: 'files', id: 'nosuchrecord00', field: 'file' }), { status: 404, code: 'file_not_found' }, 'no such record')
+    await refused(cubby.ai.fileImagePart({ collection: 'files', id: pixel.id, field: 'path' }), { status: 404, code: 'file_not_found' }, 'not a file field')
+    await refused({ type: 'image_file', image_file: { ...byRecord.image_file, name: 'other.png' } }, { status: 404, code: 'file_not_found' }, 'a file the field does not hold')
+    await refused(cubby.ai.fileImagePart({ collection: 'ai_rate', id: pixel.id, field: 'key' }), { status: 404, code: 'file_not_found' }, 'a hook-only collection')
+    await refused(cubby.ai.fileImagePart({ path: 'smoke/notes.txt' }), { status: 415, code: 'not_an_image' }, 'a text file')
+    await refused(cubby.ai.fileImagePart({ path: 'smoke/big.png' }), { status: 413, code: 'image_too_large' }, 'over maxImageBytes')
+    await refused({ type: 'image_file', image_file: { collection: 'files', id: '../x', field: 'file' } }, { status: 400, code: 'bad_request' }, 'a malformed reference')
+    assert.deepEqual(await chat([ask, byPath, PNG_PART]), { status: 403, code: 'images_not_allowed' }, 'stored and inline images share one count')
+
+    // An app that takes no images takes no stored ones either.
+    const hello = await fetch(`${BASE}/_cubby/ai/chat`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: impersonated.token },
+      body: JSON.stringify({ app: 'hello', messages: [GREETING[0], { role: 'user', content: [{ type: 'text', text: GREETING[1].content }, byPath] }] }),
+    })
+    assert.equal(hello.status, 403)
+    assert.equal((await hello.json()).code, 'images_not_allowed')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+    for (const path of ['smoke/pixel.png', 'smoke/notes.txt', 'smoke/big.png']) await cubby.fs.remove(path).catch(() => {})
+  }
+})
+
 await test('sites: "hidden": "access" cards reach only allowed identities', async () => {
   const { writeFileSync, mkdirSync, rmSync, readFileSync } = await import('node:fs')
   // No underscore: the endpoint skips _-prefixed dirs like every app scan.

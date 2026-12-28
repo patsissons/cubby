@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url'
 
 const require = createRequire(import.meta.url)
 const { parseAiPolicy } = require('../pb_hooks/lib/config.js')
-const { normalizeMessages, checkContent, resolveOptions } = require('../pb_hooks/lib/ai.js')
+const { normalizeMessages, statFileImages, readFileImages, checkContent, resolveOptions } = require('../pb_hooks/lib/ai.js')
 
 globalThis.__hooks = fileURLToPath(new URL('../pb_hooks', import.meta.url))
 globalThis.$os = { getenv: (name) => (name === 'OPENROUTER_API_KEY' ? 'test-key' : ''), readFile: () => '{}' }
@@ -244,6 +244,107 @@ await test('provider: plain responses get zero reasoning and no citations', () =
   const out = parseResponse(MODEL, { choices: [{ message: { content: 'hi' } }], usage: { prompt_tokens: 1 } })
   assert.deepEqual(out.usage, { input: 1, output: 0, reasoning: 0 })
   assert.deepEqual(out.citations, [])
+})
+
+// --- stored images (image_file parts) -------------------------------------------
+
+const stored = (ref) => ({ type: 'image_file', image_file: ref })
+const SHELF = { collection: 'wine_photos', id: 'abc123def456ghi', field: 'image' }
+
+await test('stored images: a reference becomes an empty image part awaiting its bytes', () => {
+  const [msg] = normalized([user([text('List the bottles.'), stored(SHELF)])])
+  assert.deepEqual(msg.content, [text('List the bottles.'), { type: 'image_url', image_url: { url: '' } }])
+  assert.equal(msg.text, 'List the bottles.')
+  assert.deepEqual(msg.images.map((i) => i.file), [SHELF])
+  assert.equal(msg.images[0].part, msg.content[1], 'the images entry points at the part the provider will see')
+
+  const [byPath] = normalized([user([stored({ app: 'hello', path: 'shelf/one.jpg' })])])
+  assert.deepEqual(byPath.images[0].file, { app: 'hello', path: 'shelf/one.jpg' })
+  const [named] = normalized([user([stored({ ...SHELF, name: 'shelf_x1.jpg', extra: 'dropped' })])])
+  assert.deepEqual(named.images[0].file, { ...SHELF, name: 'shelf_x1.jpg' }, 'unknown keys never travel on')
+})
+
+await test('stored images: malformed references are a bad request', () => {
+  for (const ref of [
+    null,
+    'wine_photos/abc/image',
+    {},
+    { collection: 'wine_photos', id: 'abc' },
+    { collection: 'wine photos', id: 'abc', field: 'image' },
+    { collection: 'wine_photos', id: "abc' || 1=1", field: 'image' },
+    { collection: 'wine_photos', id: 'abc', field: 'image', name: '../secret.jpg' },
+    { collection: 'wine_photos', id: 'abc', field: 'image', name: '' },
+    { path: 'shelf.jpg' },
+    { app: 'hello', path: '' },
+    { app: 'he llo', path: 'shelf.jpg' },
+  ]) {
+    const out = normalizeMessages([user([stored(ref)])])
+    assert.equal(out.error?.status, 400, JSON.stringify(ref))
+    assert.equal(out.error.body.code, 'bad_request')
+  }
+})
+
+await test('stored images: looked up once each, counted with inline images, sized by the policy', () => {
+  const policy = parseAiPolicy({ models: ['m'], maxImages: 2, maxImageBytes: 1000 })
+  const messages = normalized([user([text('compare'), stored(SHELF), image(PNG)])])
+  const asked = []
+  const none = statFileImages(messages, policy, 'wine', (ref) => {
+    asked.push(ref)
+    return { key: 'k1', size: 800, type: 'image/jpeg' }
+  })
+  assert.equal(none, null)
+  assert.deepEqual(asked, [SHELF], 'inline images are not looked up')
+  assert.equal(messages[0].images[0].bytes, 800)
+  assert.equal(checkContent(messages, policy, 'wine'), null)
+
+  // Over the count: refused before any lookup.
+  const three = normalized([user([stored(SHELF), stored(SHELF), image(PNG)])])
+  let lookups = 0
+  const tooMany = statFileImages(three, policy, 'wine', () => {
+    lookups++
+    return { key: 'k', size: 1, type: 'image/png' }
+  })
+  assert.equal(tooMany.error.body.code, 'images_not_allowed')
+  assert.equal(lookups, 0)
+
+  // An app without maxImages takes no stored images either.
+  const off = statFileImages(normalized([user([stored(SHELF)])]), parseAiPolicy({ models: ['m'] }), 'plain', () => assert.fail('no lookup'))
+  assert.equal(off.error.status, 403)
+  assert.match(off.error.body.message, /does not accept images/)
+
+  // A lookup error is the answer; later references are not tried.
+  const two = normalized([user([stored(SHELF), stored({ app: 'hello', path: 'b.jpg' })])])
+  const seen = []
+  const gone = statFileImages(two, policy, 'wine', (ref) => {
+    seen.push(ref)
+    return { error: { status: 404, body: { code: 'file_not_found', message: 'no' } } }
+  })
+  assert.equal(gone.error.body.code, 'file_not_found')
+  assert.equal(seen.length, 1)
+
+  // The size the lookup reports is what checkContent enforces.
+  const big = normalized([user([stored(SHELF)])])
+  assert.equal(statFileImages(big, policy, 'wine', () => ({ key: 'k', size: 5000, type: 'image/jpeg' })), null)
+  assert.equal(checkContent(big, policy, 'wine').error.body.code, 'image_too_large')
+
+  // No stored images: nothing to do, whatever the policy.
+  assert.equal(statFileImages(normalized([user('hi')]), parseAiPolicy(null), 'plain', () => assert.fail('no lookup')), null)
+})
+
+await test('stored images: read into the very parts the provider request carries', () => {
+  const policy = parseAiPolicy({ models: ['m'], maxImages: 2 })
+  const messages = normalized([user([text('compare'), stored(SHELF), image(PNG)])])
+  statFileImages(messages, policy, 'wine', () => ({ key: 'storage/key.jpg', size: 3, type: 'image/jpeg' }))
+  const request = buildRequest(MODEL, messages, { maxTokens: 10 })
+  assert.equal(request.body.messages[0].content[1].image_url.url, '', 'built before the read')
+  const handles = []
+  readFileImages(messages, (handle) => {
+    handles.push(handle.key)
+    return 'data:image/jpeg;base64,AAAA'
+  })
+  assert.deepEqual(handles, ['storage/key.jpg'], 'only stored images are read')
+  assert.deepEqual(request.body.messages[0].content, [text('compare'), image('data:image/jpeg;base64,AAAA'), image(PNG)])
+  assert.ok(!JSON.stringify(request.body).includes('storage/key.jpg'), 'storage keys and references never reach the provider')
 })
 
 console.log(passed === 0 ? 'no tests ran' : process.exitCode ? 'AI TESTS FAILED' : `all ${passed} tests passed`)

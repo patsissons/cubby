@@ -183,6 +183,33 @@ Reads are public; writes need a signed-in user. Files are shared per
 (app, path): for per-user data, put the user id in the path
 (`notes/${cubby.identity.user.id}.txt`).
 
+For files that may be sent over a slow or dropping connection (phone
+photos, anything large), upload in chunks. `cubby.fs.upload` puts a Blob
+into a file field of an existing record in any collection the signed-in
+user may update, your app's own included; `cubby.fs.write(path, blob,
+{ resumable: true })` does the same for a cubby.fs path.
+
+```js
+// Create the row first (its file field must not be required), then fill it.
+const photo = await cubby.db.collection('photos').create({ owner: cubby.identity.user.id })
+try {
+  await cubby.fs.upload({ collection: 'my_app_photos', id: photo.id, field: 'image' }, file, {
+    onProgress: ({ sent, total }) => (bar.value = sent / total),
+  })
+} catch (err) {
+  // upload_interrupted: the connection gave out after the retries. Keep the
+  // File (or the bytes) and call upload again with the same target: it
+  // carries on from the chunks already received, for up to 24 hours.
+  if (err.code !== 'upload_interrupted') throw err
+}
+```
+
+Each chunk (256 KiB by default) is retried on its own, and the same bytes
+sent again to the same place resume rather than restart, even after a page
+reload. The field's own `maxSize` and `mimeTypes` still decide what is
+kept (`file_rejected` when they refuse it). `collection` is the full
+collection name. Shrink photos before uploading; do not send originals.
+
 ### Markdown: cubby.markdown (opt-in script)
 
 When an app needs markdown — rendering user text, notes, comments, an
@@ -306,6 +333,22 @@ const rated = await cubby.ai.chat({
 rated.citations                          // [{url, title}] from web search; [] otherwise
 rated.usage.reasoning                    // reasoning tokens, included in usage.output
 ```
+
+An image the instance already stores does not need sending again:
+`cubby.ai.fileImagePart` names it and the proxy reads it server-side. Use
+it with `cubby.fs.upload` so a photo crosses a slow connection once, in
+chunks, however many times it is asked about.
+
+```js
+const stored = cubby.ai.fileImagePart({ collection: 'my_app_photos', id: photo.id, field: 'image' })
+// or a cubby.fs path: cubby.ai.fileImagePart({ path: 'shelf.jpg' })
+await cubby.ai.chat({ messages: [{ role: 'user', content: [{ type: 'text', text: 'List the bottles.' }, stored] }] })
+```
+
+The signed-in user must be able to view the record (its collection's view
+rule), and the file must be a JPEG, PNG, WebP or GIF within
+`maxImageBytes`; it counts toward `maxImages` like any image. Otherwise:
+`file_not_found`, `not_an_image`, `image_too_large`.
 
 Handle these errors gracefully: `provider_unconfigured` (deployment has no
 key for that provider), `model_not_allowed` (not in the app's allowlist),

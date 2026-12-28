@@ -590,3 +590,47 @@ in the app's cubby.json `ai` block. Like `models`, they default to off, so
 - **Validation is pure.** The checks live in `pb_hooks/lib/ai.js` and run
   before the rate stamp, the same as the earlier content checks, so Node
   tests cover them without a server or key.
+
+
+## Resumable uploads are chunk rows joined by a hook
+
+A phone photo sent over a weak connection can time out before it finishes,
+and PocketBase has no chunked or resumable upload of its own. The platform
+adds one (`cubby.fs.upload`, `/_cubby/uploads`), with a companion on the AI
+proxy: an `image_file` message part that names a stored image, so a photo
+that was uploaded once is not sent a second time inside the AI request.
+
+- **Routes, not collection rules.** `uploads` and `upload_chunks` are
+  hook-only. Chunk sizes, chunk numbers and ownership are checked in one
+  place, and clients cannot write rows that only look like an upload.
+- **The target is a file field of an existing record.** That covers an
+  app's own private collections, which `cubby.fs` paths cannot (the
+  `files` collection is world-readable). The cost is that the record must
+  exist first, so its file field cannot be `required`. Access is the
+  collection's update rule, evaluated with the field in the request body;
+  the save goes through PocketBase's validation, so size and MIME limits
+  are the field's own. A path target is the one special case, because a
+  `files` row cannot exist without its file.
+- **Chunks are joined on disk, not in JavaScript.** Each chunk is a stored
+  file (so S3-backed instances work too). Completing copies them in order
+  into a temporary file with Go's `ReadFrom`, then saves that file.
+  Joining byte arrays in the JSVM was measured first: it works, but a 3 MB
+  file cost about 250 MB of memory.
+- **Resume is by content, not by a client-kept id.** The client sends the
+  file's SHA-256; a start that matches an unfinished upload (same person,
+  target, size and hash) returns it. Nothing has to survive in the page,
+  so a reload or a crashed tab resumes too. Files over 64 MiB are not
+  hashed and so only resume within one call.
+- **A finished upload keeps its answer for a day.** The reply to
+  `complete` is the one message that cannot be retried blindly, so the row
+  stays (without its chunks) and answers the same again.
+- **Stored images are read after the rate stamp.** Looking one up (exists,
+  viewable, an image by its first bytes, within `maxImageBytes`) is cheap
+  and happens with the other content checks. Reading and base64-encoding
+  it in the JSVM is the costly part (about 0.2 s for 500 KB), so it waits
+  until the request has been let in and the provider key is known to be
+  set.
+- **The platform bundle budget went from 16 to 17 KB gzipped.** The
+  uploader is about 1.5 KB. It stays in `platform.js` because it is part
+  of `cubby.fs`; splitting it into an opt-in module is the alternative if
+  the budget matters more than the one-tag convenience.

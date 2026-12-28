@@ -248,6 +248,55 @@ writes get a content type from a small extension map. All fs calls disable
 the PB SDK's request auto-cancellation so concurrent operations (e.g. two
 images uploading at once) don't abort each other.
 
+### Resumable uploads
+
+A normal write is one request: on a slow or dropping connection a large
+file can time out and has to start over. `cubby.fs.upload` sends a file in
+chunks instead, into a file field of any record the signed-in user may
+update (an app's own collection, not only the `files` collection), and
+`cubby.fs.write(path, blob, { resumable: true })` does the same for a path.
+
+```js
+const result = await cubby.fs.upload(
+  { collection: 'my_app_photos', id: record.id, field: 'image' },
+  file,
+  { onProgress: ({ sent, total }) => {}, signal }
+)
+result.file // the stored file name; refetch the record for the rest
+```
+
+The routes behind it (`pb_hooks/uploads.pb.js`, logic in
+`pb_hooks/lib/uploads.js`):
+
+| Route | What it does |
+| --- | --- |
+| `POST /_cubby/uploads` | Start, or resume the same file: `{ collection, id, field }` or `{ app, path }`, plus `name`, `size`, `chunkSize?`, `fingerprint?`. Answers `{ id, size, chunkSize, chunks, received }` |
+| `PUT /_cubby/uploads/{id}/{seq}` | One chunk as the raw body; its length must be exactly `chunkSize` (the remainder for the last) |
+| `GET /_cubby/uploads/{id}` | The same description, to see which chunks arrived |
+| `POST /_cubby/uploads/{id}/complete` | Join the chunks and save the file on the target; `409 upload_incomplete` lists what is missing |
+| `DELETE /_cubby/uploads/{id}` | Give up and free the chunks |
+
+Chunks are 256 KiB by default, growing for big files so an upload stays
+near 48 requests (bounds: 64 KiB to 8 MiB, at most 1000 chunks). The client
+retries each chunk on its own with a growing wait, paces chunk starts
+300 ms apart for PocketHost's request limit, and throws
+`upload_interrupted` when the retries run out. Calling `upload` again with
+the same bytes and target resumes: the client sends a SHA-256 of the file
+as `fingerprint`, and a start that matches an unfinished upload of the same
+person, target and size returns it with the chunks it already has. That
+works across page reloads for 24 hours, after which uploads are swept.
+
+Server-side the chunks are rows in the hook-only `upload_chunks`
+collection, one stored file each, under an `uploads` row. Completing
+streams them in order into a temporary file and saves that on the target
+through PocketBase's normal validation, so the field's `maxSize` and
+`mimeTypes` decide what is kept (`400 file_rejected`). The target record is
+checked against its collection's update rule at start and again at
+completion, with the file field present in the request body so a rule
+that guards the field sees the change. A single-file field is replaced; a
+multi-file field gets the file appended. A finished upload keeps its answer
+on its row, so a client that lost the reply to `complete` can ask again.
+
 ## Markdown: cubby.markdown (opt-in)
 
 Markdown rendering and editing ship as a separate bundle so apps that
@@ -723,10 +772,19 @@ const res = await cubby.ai.chat({
 console.log(res.text, res.usage, res.model, res.provider)
 ```
 
-Message content is a string or an array of parts: `{ type: 'text', text }`
-and `{ type: 'image_url', image_url: { url } }`, where the url must be a
+Message content is a string or an array of parts: `{ type: 'text', text }`,
+`{ type: 'image_url', image_url: { url } }`, where the url must be a
 base64 `data:image/(jpeg|png|webp|gif)` URL (the provider never fetches
-remote images on the deployment's behalf). `cubby.ai.imagePart(fileOrBlob,
+remote images on the deployment's behalf), and `{ type: 'image_file',
+image_file: { collection, id, field, name? } }` (or `{ app, path }` for a
+cubby.fs path) for an image the instance already stores.
+`cubby.ai.fileImagePart(target)` builds that last one. The proxy checks
+that the caller may view the record (the collection's view rule), that the
+file is a JPEG, PNG, WebP or GIF by its first bytes and within
+`maxImageBytes`, and then reads and encodes it itself after the rate
+stamp, so a client on a slow connection never re-sends a photo it has
+already uploaded. A file the caller may not see answers `404
+file_not_found`, the same as one that does not exist. `cubby.ai.imagePart(fileOrBlob,
 { maxEdge = 1600, quality = 0.85 })` builds one from a File or Blob: it
 decodes with EXIF orientation, scales the longest edge down to `maxEdge`,
 flattens onto white and encodes a JPEG. Two options ride along with

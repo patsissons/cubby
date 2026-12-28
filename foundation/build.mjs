@@ -80,7 +80,8 @@ const coreResolver = (mode) => ({
 // top-level call, and index.js is shared with the IIFE build.
 const MODULES = [
   { name: 'core', dir: 'core', gz: 4, esm: 'index.js', self: true },
-  { name: 'platform', dir: 'platform', gz: 16, esm: 'esm.js' },
+  // platform grew past 16 with resumable uploads (fs.upload, ~1.5KB).
+  { name: 'platform', dir: 'platform', gz: 17, esm: 'esm.js' },
   { name: 'markdown', dir: 'markdown', gz: 8, esm: 'index.js' },
   { name: 'editor', dir: 'editor', gz: 4 },
   { name: 'nav', dir: 'nav', gz: 4 },
